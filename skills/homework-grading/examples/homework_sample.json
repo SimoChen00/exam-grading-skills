@@ -1,0 +1,38 @@
+{
+  "student": "示例学生",
+  "subject": "数学",
+  "assignment": "课堂练习（示例）",
+  "date": "YYYY-MM-DD",
+  "grade_note": "",
+  "strengths": "第 1(a) 问的求导正确，常数项处理清晰。",
+  "priorities": [
+    {"topic": "驻点坐标", "advice": "令一阶导数等于零求横坐标，再将横坐标代回原函数。"},
+    {"topic": "定积分面积", "advice": "先标出积分上下限，再写出并代入原函数。"}
+  ],
+  "pages": [
+    {
+      "image": "page-01.png",
+      "section": "微分",
+      "title": "第 1 题 · 导数与驻点",
+      "parts": [
+        {"label": "1(a)", "score": 2, "max": 2, "attempted": true, "stamp": [3, 26]},
+        {
+          "label": "1(b)", "score": 1, "max": 3, "attempted": true, "stamp": [3, 53],
+          "comment": "求得横坐标后，要代回原函数求纵坐标。",
+          "corrections": [{"underline": [30, 49, 62], "at": [52, 59], "text": "代回原函数"}]
+        }
+      ]
+    },
+    {
+      "image": "page-02.png",
+      "section": "积分",
+      "title": "第 2 题 · 定积分求面积",
+      "parts": [
+        {
+          "label": "2", "score": 0, "max": 3, "attempted": false, "stamp": [3, 25],
+          "comment": "先写出积分上下限，再将上下限代入原函数相减。"
+        }
+      ]
+    }
+  ]
+}

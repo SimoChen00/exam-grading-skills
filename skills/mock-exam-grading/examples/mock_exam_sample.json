@@ -1,0 +1,47 @@
+{
+  "meta": {
+    "eyebrow": "EDEXCEL IAL 模考卷面批改报告",
+    "student": "学生姓名",
+    "subject": "Pure Mathematics P3（WMA13/01）",
+    "short_title": "P3 2010 模考",
+    "paper_source": "2020 年 10 月卷",
+    "earned": 62,
+    "possible": 75,
+    "grade": "B",
+    "grade_label": "对应等级（2010 官方线）",
+    "grade_note": "距 A 线（64）差 2 分",
+    "boundaries_note": "参照 2020 年 10 月官方等级线：A = 64，B = 53，C = 42，D = 31，E = 20"
+  },
+  "questions": [
+    { "label": "Q1", "topic": "三角二倍角方程", "earned": 5, "possible": 5, "summary": "满分" },
+    { "label": "Q2", "topic": "对数线性化与指数模型", "earned": 6, "possible": 6, "summary": "满分" }
+  ],
+  "strengths": [
+    "<b>基础扎实</b>：第 1、2 题步骤规范、计算准确。"
+  ],
+  "weaknesses": [
+    "<b>前后问脱节</b>：带 Hence 的小问未调用上一问结论。"
+  ],
+  "plan": [
+    "<b>优先复练 Hence 题型</b>：专项练习求导定值域与恒等式降幂积分。"
+  ],
+  "pages": [
+    {
+      "orig_page": 1,
+      "q_label": "封面 / 总分",
+      "q_score": "62 / 75（B）",
+      "q_status": "part",
+      "stamps": [
+        { "x": 72, "y": 37.5, "text": "62 / 75 (B)", "status": "part" }
+      ],
+      "highlights": [
+        { "x": 20, "y": 48, "w": 26, "h": 4, "kind": "box", "status": "bad", "tag": "①" },
+        { "x": 29, "y": 63, "w": 5, "h": 3, "kind": "oval", "status": "part", "tag": "②" }
+      ],
+      "cards": [
+        { "title": "总分与等级", "status": "part", "body": "得分 <b>62 / 75</b>，对应等级 <b>B</b>。" },
+        { "title": "批注图例", "status": "info", "body": "<span class='tag ok'>✓ 满分</span> 全部得分<br><span class='tag part'>△ 部分得分</span> 部分扣分<br><span class='tag bad'>✗ 0 分</span> 思路偏差或未完成" }
+      ]
+    }
+  ]
+}

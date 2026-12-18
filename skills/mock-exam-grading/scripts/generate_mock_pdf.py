@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""
+模考卷面批改 PDF 通用生成脚本
+=============================
+用途：
+  将原卷扫描 PDF（或预处理图片目录）与结构化批改 JSON 合成为
+  「首页考试诊断总结 + 原卷逐页批注」PDF。
+  零第三方 Python 依赖（仅用标准库 + 本机 Chrome/Edge Headless）。
+
+用法：
+  python scripts/generate_mock_pdf.py --pdf 原卷.pdf --data 批改数据.json --out 姓名_单元_考季_卷面批改.pdf
+  python scripts/generate_mock_pdf.py --images-dir tmp/原卷页 --data 批改数据.json --out 姓名_单元_考季_卷面批改.pdf
+
+沙箱两段式导出：
+  1. python scripts/generate_mock_pdf.py --pdf 原卷.pdf --data 批改数据.json --html-only --html-out tmp/marked.html
+  2. python scripts/generate_mock_pdf.py --export-html tmp/marked.html --out 姓名_单元_考季_卷面批改.pdf
+
+关键约定：
+  1. 页面固定 245mm × 266mm（左 158mm × 222mm 原卷无损扫描区 + 右 62mm 批注卡片栏）。
+  2. 四色语义编码：
+     - ok   (#1E6B45 绿): ✓ 满分题/满分小问
+     - part (#B24A12 橙): △ 部分得分
+     - bad  (#B4232A 红): ✗ 0 分或核心失误
+     - info (#245194 蓝): 订正步骤 / 衔接提示 / 图例
+  3. 导出 PDF 后必须逐页渲染核对首页、页序、印章与框选是否遮挡手写作答及页脚是否裁切。
+"""
+
+import argparse
+import base64
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def extract_pdf_pages(pdf_path: Path, work_dir: Path) -> list[Path]:
+    """优先无损提取扫描 PDF 内的 JPEG 流；若页数不匹配或含矢量页，回退到 pdftoppm。"""
+    data = pdf_path.read_bytes()
+    jpegs = []
+    for m in re.finditer(rb"/DCTDecode", data):
+        s_pos = data.find(b"stream", m.end())
+        if s_pos == -1:
+            continue
+        start = s_pos + 6
+        if data[start : start + 2] == b"\r\n":
+            start += 2
+        elif data[start : start + 1] in (b"\n", b"\r"):
+            start += 1
+        end = data.find(b"endstream", start)
+        if end == -1:
+            continue
+        raw = data[start:end].rstrip(b"\r\n")
+        if raw.startswith(b"\xff\xd8") and raw.endswith(b"\xff\xd9") and len(raw) >= 50_000:
+            jpegs.append(raw)
+
+    if jpegs:
+        out_paths = []
+        for idx, raw in enumerate(jpegs, start=1):
+            p = work_dir / f"page_{idx:02d}.jpg"
+            p.write_bytes(raw)
+            out_paths.append(p)
+        return out_paths
+
+    pdftoppm = shutil.which("pdftoppm")
+    if not pdftoppm:
+        raise RuntimeError("未能直接提取 JPEG 且系统未找到 pdftoppm，无法渲染原卷页面。")
+    prefix = work_dir / "page"
+    subprocess.run([pdftoppm, "-jpeg", "-r", "180", str(pdf_path), str(prefix)], check=True)
+    return sorted(work_dir.glob("page-*.jpg"))
+
+
+def img_data_uri(img_path: Path) -> str:
+    b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    mime = "image/png" if img_path.suffix.lower() == ".png" else "image/jpeg"
+    return f"data:{mime};base64,{b64}"
+
+
+def render_html(cfg: dict, page_imgs: list[Path]) -> str:
+    meta = cfg["meta"]
+    questions = cfg["questions"]
+    pages = cfg["pages"]
+
+    # 1. 自动核分与页数校验
+    earned_sum = sum(int(q["earned"]) for q in questions)
+    possible_sum = sum(int(q["possible"]) for q in questions)
+    assert earned_sum == int(meta["earned"]), f"逐题得分合计 {earned_sum} != 总分 {meta['earned']}"
+    assert possible_sum == int(meta["possible"]), f"逐题满分合计 {possible_sum} != 满分 {meta['possible']}"
+    assert len(pages) == len(page_imgs), f"批注页数 {len(pages)} != 原卷页数 {len(page_imgs)}"
+
+    total_pages = 1 + len(pages)
+    full_count = sum(1 for q in questions if int(q["earned"]) == int(q["possible"]))
+    lost_marks = possible_sum - earned_sum
+
+    # 2. 首页逐题表
+    rows_html = []
+    for q in questions:
+        st = "ok" if q["earned"] == q["possible"] else ("bad" if q["earned"] == 0 else "part")
+        rows_html.append(
+            f"""
+            <tr>
+              <td class="col-q"><b>{html.escape(q['label'])}</b></td>
+              <td class="col-t">{html.escape(q['topic'])}</td>
+              <td class="col-s"><span class="pill {st}">{q['earned']} / {q['possible']}</span></td>
+              <td class="col-n">{q['summary']}</td>
+            </tr>"""
+        )
+
+    strengths_li = "".join(f"<li>{item}</li>" for item in cfg["strengths"])
+    weaknesses_li = "".join(f"<li>{item}</li>" for item in cfg["weaknesses"])
+    plan_li = "".join(f"<li>{item}</li>" for item in cfg["plan"])
+
+    eyebrow_text = html.escape(meta.get("eyebrow", "模考卷面批改报告"))
+    grade_text = html.escape(meta.get("grade", "—"))
+    grade_sub = html.escape(meta.get("grade_note", ""))
+    grade_label = html.escape(meta.get("grade_label", "对应等级"))
+    boundaries_note = html.escape(meta.get("boundaries_note", ""))
+    score_badge = f"{earned_sum} / {possible_sum}" + (f"（{grade_text}）" if meta.get("grade") else "")
+
+    summary_cls = "page summary-page compact-summary" if len(questions) >= 10 else "page summary-page"
+    summary_page = f"""
+<section class="{summary_cls}">
+  <div class="page-head">
+    <div>
+      <div class="eyebrow">{eyebrow_text}</div>
+      <h1>{html.escape(meta['student'])} · {html.escape(meta['subject'])}</h1>
+    </div>
+    <div class="head-meta">{html.escape(meta['paper_source'])}</div>
+  </div>
+
+  <div class="kpi-strip">
+    <div class="kpi-card primary">
+      <div class="kpi-label">模考总分</div>
+      <div class="kpi-val">{earned_sum} <span class="kpi-sub">/ {possible_sum}</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">{grade_label}</div>
+      <div class="kpi-val grade">{grade_text} <span class="kpi-sub">{grade_sub}</span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">满分题数</div>
+      <div class="kpi-val">{full_count} <span class="kpi-sub">/ {len(questions)} 题</span></div>
+    </div>
+  </div>
+
+  <div class="sec-title">逐题得分明细</div>
+  <table class="score-table">
+    <thead>
+      <tr>
+        <th style="width:10%">题号</th>
+        <th style="width:28%">核心考点</th>
+        <th style="width:14%">得分</th>
+        <th style="width:48%">作答表现与扣分摘要</th>
+      </tr>
+    </thead>
+    <tbody>
+      {''.join(rows_html)}
+      <tr class="total-row">
+        <td><b>合计</b></td>
+        <td>全卷 {len(questions)} 题（共失 {lost_marks} 分）</td>
+        <td><span class="pill {'ok' if lost_marks == 0 else 'part'}">{earned_sum} / {possible_sum}</span></td>
+        <td>{boundaries_note}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="two-col">
+    <div class="box ok-box">
+      <div class="box-title">做得好的地方</div>
+      <ul>{strengths_li}</ul>
+    </div>
+    <div class="box bad-box">
+      <div class="box-title">主要失分点</div>
+      <ul>{weaknesses_li}</ul>
+    </div>
+  </div>
+
+  <div class="box plan-box">
+    <div class="box-title">优先复练建议</div>
+    <ol>{plan_li}</ol>
+  </div>
+
+  <div class="page-foot">
+    <span>{html.escape(meta['student'])}  /  {html.escape(meta['subject'])}  /  {html.escape(meta['paper_source'])}</span>
+    <span>第 1 页 / 共 {total_pages} 页</span>
+  </div>
+</section>
+"""
+
+    # 3. 逐页原卷批注页
+    review_pages = []
+    for idx, (spec, img_p) in enumerate(zip(pages, page_imgs), start=2):
+        stamps_html = "".join(
+            f'<div class="stamp {s["status"]}" style="left:{s["x"]}%; top:{s["y"]}%;">{html.escape(s["text"])}</div>'
+            for s in spec.get("stamps", [])
+        )
+        highlights_html = "".join(
+            f'<div class="hl hl-{h.get("kind", "box")} {h.get("status", "bad")}" '
+            f'style="left:{h["x"]}%; top:{h["y"]}%; width:{h["w"]}%; height:{h["h"]}%;">'
+            + (f'<span class="hl-tag">{html.escape(h["tag"])}</span>' if h.get("tag") else "")
+            + "</div>"
+            for h in spec.get("highlights", [])
+        )
+        cards_html = "".join(
+            f"""
+            <div class="note-card {c['status']}">
+              <div class="note-title">{html.escape(c['title'])}</div>
+              <div class="note-body">{c['body']}</div>
+            </div>"""
+            for c in spec.get("cards", [])
+        )
+        review_pages.append(
+            f"""
+<section class="page review-page">
+  <div class="page-head compact">
+    <div>
+      <div class="eyebrow">卷面批改</div>
+      <h2>{html.escape(meta['student'])} · {html.escape(meta['short_title'])} · {html.escape(spec['q_label'])}</h2>
+    </div>
+    <div class="head-right">
+      <span class="head-meta">原卷第 {spec['orig_page']} 页</span>
+      <span class="pill {spec['q_status']}">{html.escape(spec['q_score'])}</span>
+    </div>
+  </div>
+
+  <div class="review-body">
+    <div class="scan-wrap">
+      <img src="{img_data_uri(img_p)}" alt="原卷第 {spec['orig_page']} 页" />
+      {highlights_html}
+      {stamps_html}
+    </div>
+    <aside class="side-panel">
+      {cards_html}
+    </aside>
+  </div>
+
+  <div class="page-foot">
+    <span>{html.escape(meta['student'])}  /  {html.escape(meta['subject'])}  /  总分 {score_badge}</span>
+    <span>第 {idx} 页 / 共 {total_pages} 页</span>
+  </div>
+</section>
+"""
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>{html.escape(meta['student'])} {html.escape(meta['short_title'])} 卷面批改</title>
+<style>
+  @page {{ size: 245mm 266mm; margin: 0; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    color: #17283A;
+    background: #ffffff;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }}
+  .page {{
+    width: 245mm;
+    height: 266mm;
+    padding: 9mm 10mm 8mm 10mm;
+    position: relative;
+    page-break-after: always;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }}
+  .page:last-child {{ page-break-after: auto; }}
+  .page-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding-bottom: 3.5mm;
+    border-bottom: 1.5px solid #D8E1E9;
+    margin-bottom: 4.5mm;
+  }}
+  .page-head.compact {{ padding-bottom: 2.5mm; margin-bottom: 3.5mm; }}
+  .eyebrow {{ font-size: 9pt; font-weight: 700; color: #245194; letter-spacing: 0.5px; margin-bottom: 1mm; }}
+  h1 {{ font-size: 16pt; font-weight: 700; color: #17283A; }}
+  h2 {{ font-size: 13pt; font-weight: 700; color: #17283A; }}
+  .head-meta {{ font-size: 9.5pt; color: #586F82; }}
+  .head-right {{ display: flex; align-items: center; gap: 8px; }}
+  .kpi-strip {{ display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 4mm; margin-bottom: 4mm; }}
+  .kpi-card {{ background: #F4F7FA; border: 1px solid #D8E1E9; border-radius: 6px; padding: 3.5mm 4.5mm; }}
+  .kpi-card.primary {{ background: #EEF4FC; border-color: #B7CBE8; }}
+  .kpi-label {{ font-size: 8.5pt; color: #455970; margin-bottom: 1.5mm; }}
+  .kpi-val {{ font-size: 17pt; font-weight: 700; color: #17283A; }}
+  .kpi-val.grade {{ color: #245194; }}
+  .kpi-sub {{ font-size: 9.5pt; font-weight: 400; color: #586F82; }}
+  .sec-title {{ font-size: 10.5pt; font-weight: 700; color: #245194; margin-bottom: 2.5mm; }}
+  .score-table {{ width: 100%; border-collapse: collapse; font-size: 8.8pt; margin-bottom: 4mm; }}
+  .score-table th {{ background: #245194; color: #ffffff; text-align: left; padding: 1.9mm 3mm; font-weight: 700; }}
+  .score-table td {{ padding: 1.75mm 3mm; border-bottom: 1px solid #E2E9F0; vertical-align: middle; }}
+  .score-table tr:nth-child(even) td {{ background: #F9FBFD; }}
+  .score-table tr.total-row td {{ background: #EEF4FC; border-top: 1.5px solid #245194; border-bottom: 1.5px solid #245194; font-weight: 600; }}
+  .pill {{ display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 8.5pt; font-weight: 700; white-space: nowrap; }}
+  .pill.ok {{ background: #E6F4EC; color: #1E6B45; border: 1px solid #9AD3B4; }}
+  .pill.part {{ background: #FDF2E9; color: #B24A12; border: 1px solid #F1B98E; }}
+  .pill.bad {{ background: #FCEAEA; color: #A52B31; border: 1px solid #E8A2A6; }}
+  .pill.info {{ background: #EEF4FC; color: #245194; border: 1px solid #B7CBE8; }}
+  .two-col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 4mm; margin-bottom: 4mm; }}
+  .box {{ border: 1px solid #D8E1E9; border-radius: 6px; padding: 3.5mm 4.5mm; font-size: 9pt; line-height: 1.52; }}
+  .ok-box {{ background: #F4FBF7; border-color: #B8DEC9; }}
+  .bad-box {{ background: #FDF6F6; border-color: #EBC0C2; }}
+  .plan-box {{ background: #F7F9FC; border-color: #C7D7EA; }}
+  .box-title {{ font-size: 10pt; font-weight: 700; margin-bottom: 2mm; color: #17283A; }}
+  .ok-box .box-title {{ color: #1E6B45; }}
+  .bad-box .box-title {{ color: #A52B31; }}
+  .plan-box .box-title {{ color: #245194; }}
+  .box ul, .box ol {{ padding-left: 4.5mm; }}
+  .box li {{ margin-bottom: 1.2mm; }}
+  .compact-summary .page-head {{ padding-bottom: 2.5mm; margin-bottom: 3.5mm; }}
+  .compact-summary .kpi-strip {{ margin-bottom: 3mm; }}
+  .compact-summary .kpi-card {{ padding: 2.8mm 4mm; }}
+  .compact-summary .score-table {{ font-size: 8.5pt; margin-bottom: 3mm; }}
+  .compact-summary .score-table td {{ padding: 1.45mm 2.8mm; }}
+  .compact-summary .two-col {{ gap: 3.5mm; margin-bottom: 3mm; }}
+  .compact-summary .box {{ padding: 2.8mm 4mm; font-size: 8.6pt; line-height: 1.44; }}
+  .compact-summary .box li {{ margin-bottom: 0.9mm; }}
+  .review-body {{ flex: 1; display: flex; gap: 5mm; min-height: 0; }}
+  .scan-wrap {{
+    position: relative;
+    width: 158mm;
+    height: 222mm;
+    border: 1px solid #CBD5E1;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #fff;
+    flex-shrink: 0;
+  }}
+  .scan-wrap img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
+  .stamp {{
+    position: absolute;
+    padding: 2.5px 8px;
+    border-radius: 5px;
+    font-size: 9.5pt;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.94);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+    white-space: nowrap;
+  }}
+  .stamp.ok {{ color: #1E6B45; border: 1.5px solid #1E6B45; }}
+  .stamp.bad {{ color: #B4232A; border: 1.5px solid #B4232A; }}
+  .stamp.part {{ color: #B24A12; border: 1.5px solid #C85A17; }}
+  .stamp.info {{ color: #245194; border: 1.5px solid #245194; }}
+  .hl {{
+    position: absolute;
+    pointer-events: none;
+  }}
+  .hl-box {{ border-radius: 5px; border: 2px solid #C8232C; background: rgba(200, 35, 44, 0.06); }}
+  .hl-oval {{ border-radius: 999px; border: 2px solid #C8232C; background: rgba(200, 35, 44, 0.07); }}
+  .hl-dashed {{ border-radius: 5px; border: 1.8px dashed #C8232C; background: rgba(200, 35, 44, 0.04); }}
+  .hl-underline {{ border-bottom: 2.5px solid #C8232C; background: transparent; }}
+  .hl.part {{ border-color: #D4621A; background: rgba(212, 98, 26, 0.07); }}
+  .hl-underline.part {{ background: transparent; }}
+  .hl.info {{ border-color: #245194; background: rgba(36, 81, 148, 0.06); }}
+  .hl-tag {{
+    position: absolute;
+    top: -9px;
+    left: -9px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: #C8232C;
+    color: #ffffff;
+    font-size: 7.5pt;
+    font-weight: 700;
+    line-height: 16px;
+    text-align: center;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  }}
+  .hl.part .hl-tag {{ background: #D4621A; }}
+  .hl.info .hl-tag {{ background: #245194; }}
+  .side-panel {{ flex: 1; display: flex; flex-direction: column; gap: 3.5mm; min-width: 0; }}
+  .note-card {{
+    border: 1px solid #D8E1E9;
+    border-left: 3.5px solid #245194;
+    border-radius: 5px;
+    padding: 3mm 3.5mm;
+    background: #F9FBFD;
+    font-size: 8.8pt;
+    line-height: 1.52;
+  }}
+  .note-card.ok {{ border-left-color: #1E6B45; background: #F4FBF7; }}
+  .note-card.bad {{ border-left-color: #B4232A; background: #FDF6F6; }}
+  .note-card.part {{ border-left-color: #C85A17; background: #FFF9F4; }}
+  .note-title {{ font-size: 9.3pt; font-weight: 700; margin-bottom: 1.5mm; color: #17283A; }}
+  .note-card.ok .note-title {{ color: #1E6B45; }}
+  .note-card.bad .note-title {{ color: #B4232A; }}
+  .note-card.part .note-title {{ color: #B24A12; }}
+  .tag {{ display: inline-block; padding: 0 5px; border-radius: 3px; font-weight: 700; font-size: 8pt; margin-right: 4px; }}
+  .tag.ok {{ background: #E6F4EC; color: #1E6B45; }}
+  .tag.part {{ background: #FDF2E9; color: #B24A12; }}
+  .tag.bad {{ background: #FCEAEA; color: #A52B31; }}
+  .page-foot {{
+    margin-top: auto;
+    padding-top: 2.5mm;
+    border-top: 1px solid #D8E1E9;
+    display: flex;
+    justify-content: space-between;
+    font-size: 8.2pt;
+    color: #586F82;
+  }}
+</style>
+</head>
+<body>
+{summary_page}
+{''.join(review_pages)}
+</body>
+</html>
+"""
+
+
+def find_browser() -> str:
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        shutil.which("chrome"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("msedge"),
+        shutil.which("microsoft-edge"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    raise FileNotFoundError("未找到本机 Chrome 或 Edge，无法执行 Headless PDF 导出。")
+
+
+def export_pdf(html_path: Path, pdf_out: Path) -> None:
+    browser = find_browser()
+    with tempfile.TemporaryDirectory(prefix="marked_pdf_prof_", ignore_cleanup_errors=True) as prof_dir:
+        tmp_pdf = Path(prof_dir) / "output.pdf"
+        cmd = [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-pdf-header-footer",
+            f"--user-data-dir={prof_dir}",
+            f"--print-to-pdf={tmp_pdf}",
+            html_path.resolve().as_uri(),
+        ]
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0 or not tmp_pdf.exists():
+            raise RuntimeError(f"浏览器导出 PDF 失败（exit={res.returncode}）。如在受限沙箱中，请在沙箱外执行导出。")
+        pdf_out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tmp_pdf, pdf_out)
+
+
+def load_images_from_dir(img_dir: Path) -> list[Path]:
+    exts = {".jpg", ".jpeg", ".png"}
+    imgs = sorted(p for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in exts)
+    if not imgs:
+        raise FileNotFoundError(f"目录 {img_dir} 中未找到 .jpg/.jpeg/.png 页面图片。")
+    return imgs
+
+
+def main():
+    parser = argparse.ArgumentParser(description="生成模考卷面批改 PDF")
+    parser.add_argument("--pdf", help="学生提交的原卷 PDF 路径（与 --images-dir 二选一）")
+    parser.add_argument("--images-dir", help="已预处理/转正的页面图片目录（与 --pdf 二选一）")
+    parser.add_argument("--data", help="批改数据 JSON 路径（生成 HTML/PDF 时必填）")
+    parser.add_argument("--out", help="输出批改 PDF 路径（非 --html-only 时必填）")
+    parser.add_argument("--html-out", help="可选：保存中间 HTML 路径用于调试")
+    parser.add_argument("--html-only", action="store_true", help="仅生成 HTML，不调用浏览器导出 PDF")
+    parser.add_argument("--export-html", help="直接将已有 HTML 导出为 --out 指定的 PDF（自动走纯 ASCII 临时目录）")
+    args = parser.parse_args()
+
+    if args.export_html:
+        if not args.out:
+            parser.error("使用 --export-html 时必须提供 --out。")
+        export_pdf(Path(args.export_html), Path(args.out))
+        print(f"PDF exported: {args.out} ({Path(args.out).stat().st_size} bytes)")
+        return
+
+    if bool(args.pdf) == bool(args.images_dir):
+        parser.error("请提供 --pdf 或 --images-dir 中的一项。")
+    if not args.data:
+        parser.error("请提供 --data 批改数据 JSON 路径。")
+    if not args.html_only and not args.out:
+        parser.error("未启用 --html-only 时必须提供 --out。")
+
+    cfg = json.loads(Path(args.data).read_text(encoding="utf-8-sig"))
+    with tempfile.TemporaryDirectory(prefix="marked_pdf_pages_", ignore_cleanup_errors=True) as tmp_dir:
+        work = Path(tmp_dir)
+        imgs = load_images_from_dir(Path(args.images_dir)) if args.images_dir else extract_pdf_pages(Path(args.pdf), work)
+        html_str = render_html(cfg, imgs)
+        html_path = Path(args.html_out) if args.html_out else (work / "marked_exam.html")
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(html_str, encoding="utf-8")
+        print(f"HTML generated: {html_path} ({html_path.stat().st_size} bytes, {len(imgs) + 1} pages)")
+        if not args.html_only:
+            export_pdf(html_path, Path(args.out))
+            print(f"PDF exported: {args.out} ({Path(args.out).stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()
