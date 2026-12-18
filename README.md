@@ -15,6 +15,28 @@
 
 ---
 
+## 成品效果展示（脱敏合成示例）
+
+> 以下效果图均由本仓库内置脚本对**原创虚构模拟卷面**直接渲染生成，不含任何真实学生信息或受版权保护的真题原卷。
+
+### 1. 作业批改（`homework-grading`）
+
+| 第 1 页：作业反馈首页（完成率 / 正确率 / 分项统计） | 第 2 页：原卷灰度批注 + 得分章 + 订正红线 + 旁栏解析 |
+| :---: | :---: |
+| ![作业反馈首页](./assets/previews/homework_cover.png) | ![作业原卷批注页](./assets/previews/homework_annotated.png) |
+
+### 2. 模考批改与反馈（`mock-exam-grading`）
+
+| 第 1 页：考试诊断首页（KPI / 等级线 / 逐题明细 / 复练建议） | 批注页：四色得分章 + `①②` 错处框选 + 右侧卡片栏 |
+| :---: | :---: |
+| ![模考诊断首页](./assets/previews/mock_summary.png) | ![模考卷面批注页](./assets/previews/mock_annotated.png) |
+
+**同步生成的 Excel 模考反馈表（满分题改进建议自动留空，双端分数强校验一致）：**
+
+![Excel 模考反馈表预览](./assets/previews/mock_excel.png)
+
+---
+
 ## 仓库结构
 
 ```text
@@ -22,6 +44,8 @@ exam-grading-skills/
 ├── README.md
 ├── LICENSE
 ├── .gitignore
+├── assets/
+│   └── previews/                          # 脱敏成品效果预览图
 └── skills/
     ├── homework-grading/                  # Skill 1：作业批改
     │   ├── SKILL.md
