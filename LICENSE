@@ -1,21 +1,43 @@
-MIT License
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
 
 Copyright (c) 2026 SimoChen00
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+================================================================================
+非商业使用许可摘要（中文说明）
+================================================================================
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+本项目（包括但不限于 SKILL.md 规范、Python 脚本、JSON 示例、HTML/Excel 模板及文档）
+采用「知识共享 署名-非商业性使用-相同方式共享 4.0 国际许可协议」（CC BY-NC-SA 4.0）。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+您可以自由地：
+  1. 共享 —— 在任何媒介以任何形式复制、发行本作品；
+  2. 演绎 —— 修改、转换或以本作品为基础进行创作。
+
+惟须遵守下列条件：
+  1. 署名（BY）：您必须给出适当的署名（保留原作者 SimoChen00 及原仓库链接），
+     提供指向本许可协议的链接，同时标明是否对原始作品作了修改。
+  2. 非商业性使用（NC / 禁止商用）：您不得将本作品用于任何商业目的，包括但不限于：
+     - 商业售卖、二次打包收费分发或作为付费课程/付费社群的商业附赠品；
+     - 嵌入商业软件、付费 AI Agent 平台、SaaS 服务或盈利性商业产品中；
+     - 未经作者书面授权，由盈利性教培机构、商业公司用于商业运营或批量商用部署。
+  3. 相同方式共享（SA）：如果您再混合、转换或者基于本作品进行创作，您必须以与本
+     许可协议相同的协议分发您的贡献。
+
+如需商业使用授权，请通过 GitHub 仓库联系作者获取书面授权。
+
+================================================================================
+Official Legal Code Reference
+================================================================================
+
+This work is licensed under the Creative Commons Attribution-NonCommercial-
+ShareAlike 4.0 International License (CC BY-NC-SA 4.0).
+
+To view a copy of the full legal code, visit:
+https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
