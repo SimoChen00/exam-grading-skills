@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
-"""从已整理的作业原卷图片和逐问评分数据生成一份批改 PDF。
+"""从已整理的作业原卷图片和逐问评分数据生成一份批改 PDF（v2：支持内置拆页 + 坐标标尺图 + 稳健模式）。
 
-用法（需要 Python 3.10+、ReportLab 和 Pillow）：
-  python scripts/generate_homework_pdf.py --data 批改数据.json --images-dir tmp/原卷页 --out 作业批改.pdf
+用法（需要 Python 3.9+、ReportLab 和 Pillow）：
+  # 第 1 步（可选）：一键拆页并生成 0–100% 坐标标尺图供视觉模型读格
+  python scripts/generate_homework_pdf.py --pdf 原卷.pdf --prepare-pages tmp/hw_work
+  python scripts/generate_homework_pdf.py --images-dir tmp/原卷页 --prepare-pages tmp/hw_work
 
-复制 examples/homework_sample.json，替换基本信息、页序、分数、批注和反馈。
-照片先转正、裁边和增强，扫描 PDF 可用 `pdftoppm -r 180 -png 原卷.pdf tmp/原卷页/page` 逐页渲染。
-以裁边后的整张图为基准量位置，左上为 (0, 0)，右下为 (100, 100)。stamp 是得分章的左边缘及中心高度。
-corrections 可用 underline [起点横坐标, 终点横坐标, 高度] 和 at [文字左上角横坐标, 高度]。
-首页指标由 parts 的 score、max、attempted 自动汇总。会保留 pages 数组的顺序，续页可填空的 parts。
-若本次作业为完整真题卷，可在顶层填写可选字段 grade_note（如 "对应等级 B（A=64, B=53，距 A 差 2 分）"）。
-Windows 默认读取系统字体目录，可用 --fonts-dir 指定微软雅黑、Arial 和 Segoe UI Symbol 所在目录。
-交付前逐页渲染，核对批注是否遮挡作答，以及反馈首页、页序和统计。
+  # 第 2 步：合成批改 PDF
+  python scripts/generate_homework_pdf.py --data 批改数据.json --images-dir tmp/hw_work/pages --out 作业批改.pdf
+
+说明：
+  - 复制 examples/homework_sample.json，替换基本信息、页序、分数、批注和反馈。
+  - 以裁边后的整张图为基准量位置，左上为 (0, 0)，右下为 (100, 100)。
+  - 精批模式：填写 stamp（得分章左边缘及中心高度）与可选 corrections（红线下划线与简短提示）。
+  - 稳健模式（弱视觉定位模型推荐）：可省略 stamp 与 corrections，只保留页顶本页得分与右侧「逐问批注」卡片。
+  - 首页指标由 parts 的 score、max、attempted 自动汇总。会保留 pages 数组的顺序，续页可填空的 parts。
+  - 若本次作业为完整真题卷，可在顶层填写可选字段 grade_note（如 "对应等级 B（A=64, B=53，距 A 差 2 分）"）。
+  - Windows 默认读取系统字体目录，可用 --fonts-dir 指定微软雅黑、Arial 和 Segoe UI Symbol 所在目录。
 """
 
 import argparse
 import json
 import os
+import re
+import shutil
+import subprocess
 from collections import defaultdict
 from html import escape
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from reportlab.lib.colors import HexColor, white
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
@@ -42,6 +50,118 @@ INK, MUTED, LINE, PAPER, TEAL, RED = map(
 FULL = ('✓', HexColor('#177248'), HexColor('#EAF5EE'))
 PARTIAL = ('△', HexColor('#934715'), HexColor('#FFF3E6'))
 ZERO = ('×', HexColor('#A32934'), HexColor('#FBEDEF'))
+
+
+def extract_pdf_pages(pdf_path: Path, work_dir: Path) -> list:
+    """优先无损提取扫描 PDF 中的 JPEG 流；若未提取到，回退到 pdftoppm。"""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    data = pdf_path.read_bytes()
+    jpegs = []
+    for m in re.finditer(rb'/DCTDecode', data):
+        s_pos = data.find(b'stream', m.end())
+        if s_pos == -1:
+            continue
+        start = s_pos + 6
+        if data[start : start + 2] == b'\r\n':
+            start += 2
+        elif data[start : start + 1] in (b'\n', b'\r'):
+            start += 1
+        end = data.find(b'endstream', start)
+        if end == -1:
+            continue
+        raw = data[start:end].rstrip(b'\r\n')
+        if raw.startswith(b'\xff\xd8') and raw.endswith(b'\xff\xd9') and len(raw) >= 50_000:
+            jpegs.append(raw)
+    if jpegs:
+        out_paths = []
+        for idx, raw in enumerate(jpegs, start=1):
+            p = work_dir / f'page-{idx:02d}.jpg'
+            p.write_bytes(raw)
+            out_paths.append(p)
+        return out_paths
+
+    pdftoppm = shutil.which('pdftoppm')
+    if not pdftoppm:
+        raise RuntimeError('未能直接提取扫描 JPEG 且系统未找到 pdftoppm，请先安装 Poppler 或提供 --images-dir。')
+    prefix = work_dir / 'page'
+    subprocess.run([pdftoppm, '-r', '180', '-png', str(pdf_path), str(prefix)], check=True)
+    return sorted(work_dir.glob('page-*.png'))
+
+
+def make_grid_overlay(src_img: Path, dst_img: Path) -> None:
+    """在原图上叠加 0–100% 坐标网格刻度尺，便于视觉模型读格定位。"""
+    with Image.open(src_img) as raw:
+        base = ImageOps.exif_transpose(raw).convert('RGBA')
+    w, h = base.size
+    overlay = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    font_size = max(14, int(min(w, h) * 0.017))
+    font = None
+    for cand in [
+        r'C:\Windows\Fonts\arialbd.ttf',
+        r'C:\Windows\Fonts\arial.ttf',
+        '/System/Library/Fonts/Helvetica.ttc',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    ]:
+        if os.path.exists(cand):
+            try:
+                font = ImageFont.truetype(cand, font_size)
+                break
+            except OSError:
+                pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    major_line = (210, 38, 48, 130)
+    minor_line = (22, 94, 103, 70)
+    badge_bg = (255, 255, 255, 215)
+    text_red = (190, 24, 36, 245)
+
+    for pct in range(5, 100, 5):
+        x = int(round(w * pct / 100))
+        y = int(round(h * pct / 100))
+        is_major = pct % 10 == 0
+        color = major_line if is_major else minor_line
+        width = max(2, int(w * 0.0014)) if is_major else 1
+        draw.line([(x, 0), (x, h)], fill=color, width=width)
+        draw.line([(0, y), (w, y)], fill=color, width=width)
+        if is_major:
+            lbl = str(pct)
+            for ty in (4, h - font_size - 8):
+                draw.rectangle([x + 2, ty, x + font_size * 1.55, ty + font_size + 4], fill=badge_bg)
+                draw.text((x + 4, ty + 1), lbl, fill=text_red, font=font)
+            for tx in (4, w - int(font_size * 1.65) - 6):
+                draw.rectangle([tx, y + 2, tx + font_size * 1.55, y + font_size + 6], fill=badge_bg)
+                draw.text((tx + 2, y + 3), lbl, fill=text_red, font=font)
+
+    merged = Image.alpha_composite(base, overlay).convert('RGB')
+    dst_img.parent.mkdir(parents=True, exist_ok=True)
+    merged.save(dst_img, optimize=True)
+
+
+def prepare_pages_cmd(pdf_path, images_dir, out_dir: Path, no_grid: bool = False) -> None:
+    pages_dir = out_dir / 'pages'
+    grid_dir = out_dir / 'grid_pages'
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    if pdf_path:
+        page_imgs = extract_pdf_pages(Path(pdf_path), pages_dir)
+    else:
+        exts = {'.jpg', '.jpeg', '.png'}
+        src_imgs = sorted(p for p in Path(images_dir).iterdir() if p.is_file() and p.suffix.lower() in exts)
+        if not src_imgs:
+            raise FileNotFoundError(f'目录 {images_dir} 中未找到 .jpg/.jpeg/.png 页面图片')
+        page_imgs = []
+        for idx, p in enumerate(src_imgs, start=1):
+            dst = pages_dir / f'page-{idx:02d}{p.suffix.lower()}'
+            if p.resolve() != dst.resolve():
+                shutil.copy2(p, dst)
+            page_imgs.append(dst)
+    print(f'Clean pages ready: {pages_dir} ({len(page_imgs)} pages)')
+    if not no_grid:
+        for idx, p in enumerate(page_imgs, start=1):
+            make_grid_overlay(p, grid_dir / f'grid-{idx:02d}.png')
+        print(f'Grid ruler images ready: {grid_dir} ({len(page_imgs)} PNGs, 0-100% scale)')
 
 
 def register_fonts(directory):
@@ -104,7 +224,8 @@ def validate(data):
                 raise ValueError(f'{label} 的分值应为 0 ≤ score ≤ max，且 max 为正整数')
             if type(attempted) is not bool or (score and not attempted):
                 raise ValueError(f'{label} 的 attempted 须为布尔值，有得分的小问须计为已作答')
-            coordinates(part['stamp'], 2, label)
+            if part.get('stamp') is not None:
+                coordinates(part['stamp'], 2, label)
             for correction in part.get('corrections', []):
                 if 'underline' in correction:
                     coordinates(correction['underline'], 3, label)
@@ -218,17 +339,18 @@ def mark_scan(pdf, parts, frame):
 
     for part in parts:
         symbol, color, tint = FULL if part['score'] == part['max'] else PARTIAL if part['score'] else ZERO
-        x, y = px(part['stamp'][0]), py(part['stamp'][1])
-        label = f'{part["score"]}/{part["max"]}'
-        badge_width = 17+pdfmetrics.stringWidth(label, 'Strong', 8.5)
-        if x+badge_width > left+width or y-7 < top or y+7 > top+height:
-            raise ValueError(f'{part["label"]} 的得分章超出原卷图片，请调整 stamp')
-        rectangle(pdf, x, y-7, badge_width, 14, tint, 3)
-        pdf.setFillColor(color)
-        pdf.setFont('Signs', 9.5)
-        pdf.drawString(x+3.5, HEIGHT-y-3, symbol)
-        pdf.setFont('Strong', 8.5)
-        pdf.drawString(x+13.5, HEIGHT-y-3, label)
+        if part.get('stamp') is not None:
+            x, y = px(part['stamp'][0]), py(part['stamp'][1])
+            label = f'{part["score"]}/{part["max"]}'
+            badge_width = 17+pdfmetrics.stringWidth(label, 'Strong', 8.5)
+            if x+badge_width > left+width or y-7 < top or y+7 > top+height:
+                raise ValueError(f'{part["label"]} 的得分章超出原卷图片，请调整 stamp')
+            rectangle(pdf, x, y-7, badge_width, 14, tint, 3)
+            pdf.setFillColor(color)
+            pdf.setFont('Signs', 9.5)
+            pdf.drawString(x+3.5, HEIGHT-y-3, symbol)
+            pdf.setFont('Strong', 8.5)
+            pdf.drawString(x+13.5, HEIGHT-y-3, label)
 
         for correction in part.get('corrections', []):
             if 'underline' in correction:
@@ -281,12 +403,24 @@ def annotated_page(pdf, data, page, image_path, number):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--data', type=Path, required=True, help='UTF-8 批改数据 JSON')
-    parser.add_argument('--images-dir', type=Path, required=True, help='处理好的原卷图片目录')
-    parser.add_argument('--out', type=Path, required=True, help='批改 PDF 路径')
+    parser.add_argument('--pdf', type=Path, help='扫描 PDF 原卷（配合 --prepare-pages 使用）')
+    parser.add_argument('--prepare-pages', type=Path, help='备图模式：拆页到 <dir>/pages/ 并生成 0–100% 坐标标尺图到 <dir>/grid_pages/')
+    parser.add_argument('--no-grid', action='store_true', help='配合 --prepare-pages 使用，仅准备干净页面不绘制坐标网格')
+    parser.add_argument('--data', type=Path, help='UTF-8 批改数据 JSON')
+    parser.add_argument('--images-dir', type=Path, help='处理好的原卷图片目录')
+    parser.add_argument('--out', type=Path, help='批改 PDF 路径')
     parser.add_argument('--fonts-dir', type=Path, default=Path(os.environ.get('WINDIR', 'C:/Windows'))/'Fonts')
     args = parser.parse_args()
     try:
+        if args.prepare_pages:
+            if bool(args.pdf) == bool(args.images_dir):
+                raise ValueError('使用 --prepare-pages 时请提供 --pdf 或 --images-dir 中的一项')
+            prepare_pages_cmd(args.pdf, args.images_dir, args.prepare_pages, no_grid=args.no_grid)
+            return
+
+        if not args.data or not args.images_dir or not args.out:
+            raise ValueError('生成批改 PDF 时必须提供 --data、--images-dir 和 --out')
+
         data = json.loads(args.data.read_text(encoding='utf-8-sig'))
         validate(data)
         image_paths = [args.images_dir / page['image'] for page in data['pages']]
@@ -302,7 +436,7 @@ def main():
         pdf.save()
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_bytes(result.getvalue())
-    except (KeyError, TypeError, ValueError, OSError) as error:
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
         parser.exit(1, f'生成批改 PDF 失败：{error}\n')
     print(args.out)
 

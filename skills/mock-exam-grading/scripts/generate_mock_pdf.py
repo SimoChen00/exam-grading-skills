@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
 """
-模考卷面批改 PDF 通用生成脚本
-=============================
+模考卷面批改 PDF 通用生成脚本（v2：内置零依赖拆页 + 0–100% 坐标标尺图）
+==========================================================================
 用途：
-  将原卷扫描 PDF（或预处理图片目录）与结构化批改 JSON 合成为
-  「首页考试诊断总结 + 原卷逐页批注」PDF。
-  零第三方 Python 依赖（仅用标准库 + 本机 Chrome/Edge Headless）。
+  1. 备图模式（--prepare-pages）：
+     无需安装 PyPDF2 / PyMuPDF / tesseract，直接无损提取扫描 PDF 原卷页到
+     <dir>/pages/，并自动生成带 0–100% 坐标网格刻度尺的参考图到 <dir>/grid_pages/，
+     供视觉模型读题与读格定位。
+  2. 生成模式（--pdf 或 --images-dir + --data + --out）：
+     将原卷页面与结构化批改 JSON 合成为「首页考试诊断总结 + 原卷逐页批注」PDF。
+     零第三方 Python 依赖（仅用标准库 + 本机 Chrome/Edge Headless；若装有 Pillow
+     则极速绘制 PNG 坐标标尺图，否则自动回退为 HTML/浏览器导出）。
 
 用法：
+  # 第 1 步：一键无损拆页 + 生成 0–100% 坐标标尺图
+  python scripts/generate_mock_pdf.py --pdf 原卷.pdf --prepare-pages tmp/work
+
+  # 第 2 步：合成带批注 PDF（传入干净的 tmp/work/pages 或原卷.pdf）
+  python scripts/generate_mock_pdf.py --images-dir tmp/work/pages --data 批改数据.json --out 姓名_单元_考季_卷面批改.pdf
   python scripts/generate_mock_pdf.py --pdf 原卷.pdf --data 批改数据.json --out 姓名_单元_考季_卷面批改.pdf
-  python scripts/generate_mock_pdf.py --images-dir tmp/原卷页 --data 批改数据.json --out 姓名_单元_考季_卷面批改.pdf
 
-沙箱两段式导出：
-  1. python scripts/generate_mock_pdf.py --pdf 原卷.pdf --data 批改数据.json --html-only --html-out tmp/marked.html
-  2. python scripts/generate_mock_pdf.py --export-html tmp/marked.html --out 姓名_单元_考季_卷面批改.pdf
-
-关键约定：
-  1. 页面固定 245mm × 266mm（左 158mm × 222mm 原卷无损扫描区 + 右 62mm 批注卡片栏）。
-  2. 四色语义编码：
-     - ok   (#1E6B45 绿): ✓ 满分题/满分小问
-     - part (#B24A12 橙): △ 部分得分
-     - bad  (#B4232A 红): ✗ 0 分或核心失误
-     - info (#245194 蓝): 订正步骤 / 衔接提示 / 图例
-  3. 导出 PDF 后必须逐页渲染核对首页、页序、印章与框选是否遮挡手写作答及页脚是否裁切。
+  # 沙箱两段式导出：
+  python scripts/generate_mock_pdf.py --images-dir tmp/work/pages --data 批改数据.json --html-only --html-out tmp/marked.html
+  python scripts/generate_mock_pdf.py --export-html tmp/marked.html --out 姓名_单元_考季_卷面批改.pdf
 """
 
 import argparse
 import base64
+import contextlib
 import html
 import json
 import os
@@ -37,8 +38,19 @@ import tempfile
 from pathlib import Path
 
 
-def extract_pdf_pages(pdf_path: Path, work_dir: Path) -> list[Path]:
-    """优先无损提取扫描 PDF 内的 JPEG 流；若页数不匹配或含矢量页，回退到 pdftoppm。"""
+@contextlib.contextmanager
+def _temp_dir(prefix: str):
+    """兼容 Python 3.9+ 的临时目录管理器，清理失败时不抛异常。"""
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def extract_pdf_pages(pdf_path: Path, work_dir: Path) -> list:
+    """优先无损提取扫描 PDF 内的 JPEG 流；若未提取到或含矢量页，回退到 pdftoppm。"""
+    work_dir.mkdir(parents=True, exist_ok=True)
     data = pdf_path.read_bytes()
     jpegs = []
     for m in re.finditer(rb"/DCTDecode", data):
@@ -67,7 +79,10 @@ def extract_pdf_pages(pdf_path: Path, work_dir: Path) -> list[Path]:
 
     pdftoppm = shutil.which("pdftoppm")
     if not pdftoppm:
-        raise RuntimeError("未能直接提取 JPEG 且系统未找到 pdftoppm，无法渲染原卷页面。")
+        raise RuntimeError(
+            "未能直接从 PDF 提取扫描 JPEG 流，且系统未找到 pdftoppm。"
+            "如为非扫描型 PDF，请安装 Poppler（pdftoppm）或先导出为页面图片目录后通过 --images-dir 传入。"
+        )
     prefix = work_dir / "page"
     subprocess.run([pdftoppm, "-jpeg", "-r", "180", str(pdf_path), str(prefix)], check=True)
     return sorted(work_dir.glob("page-*.jpg"))
@@ -79,7 +94,136 @@ def img_data_uri(img_path: Path) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def render_html(cfg: dict, page_imgs: list[Path]) -> str:
+def make_grid_overlay_pil(src_img: Path, dst_img: Path) -> None:
+    """使用 Pillow 在原图上叠加 0–100% 坐标标尺网格（10% 主线 + 5% 细线 + 四边刻度）。"""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+    with Image.open(src_img) as raw:
+        base = ImageOps.exif_transpose(raw).convert("RGBA")
+    w, h = base.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    font_size = max(14, int(min(w, h) * 0.017))
+    font = None
+    for cand in [
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]:
+        if os.path.exists(cand):
+            try:
+                font = ImageFont.truetype(cand, font_size)
+                break
+            except OSError:
+                pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    major_line = (210, 38, 48, 130)
+    minor_line = (36, 81, 148, 70)
+    badge_bg = (255, 255, 255, 215)
+    text_red = (190, 24, 36, 245)
+
+    for pct in range(5, 100, 5):
+        x = int(round(w * pct / 100))
+        y = int(round(h * pct / 100))
+        is_major = pct % 10 == 0
+        color = major_line if is_major else minor_line
+        width = max(2, int(w * 0.0014)) if is_major else 1
+        draw.line([(x, 0), (x, h)], fill=color, width=width)
+        draw.line([(0, y), (w, y)], fill=color, width=width)
+
+        if is_major:
+            lbl = str(pct)
+            # Top & bottom X ticks
+            for ty in (4, h - font_size - 8):
+                draw.rectangle([x + 2, ty, x + font_size * 1.55, ty + font_size + 4], fill=badge_bg)
+                draw.text((x + 4, ty + 1), lbl, fill=text_red, font=font)
+            # Left & right Y ticks
+            for tx in (4, w - int(font_size * 1.65) - 6):
+                draw.rectangle([tx, y + 2, tx + font_size * 1.55, y + font_size + 6], fill=badge_bg)
+                draw.text((tx + 2, y + 3), lbl, fill=text_red, font=font)
+
+    merged = Image.alpha_composite(base, overlay).convert("RGB")
+    dst_img.parent.mkdir(parents=True, exist_ok=True)
+    merged.save(dst_img, optimize=True)
+
+
+def make_grid_html_fallback(page_imgs: list, dst_html: Path) -> None:
+    """无 Pillow 时的纯标准库回退：生成带 0–100% 网格刻度的 HTML 参考页。"""
+    grid_lines = []
+    for pct in range(5, 100, 5):
+        cls = "major" if pct % 10 == 0 else "minor"
+        grid_lines.append(f'<div class="gv {cls}" style="left:{pct}%"></div>')
+        grid_lines.append(f'<div class="gh {cls}" style="top:{pct}%"></div>')
+        if pct % 10 == 0:
+            grid_lines.append(f'<span class="tick tx" style="left:{pct}%">{pct}</span>')
+            grid_lines.append(f'<span class="tick ty" style="top:{pct}%">{pct}</span>')
+    grid_markup = "".join(grid_lines)
+
+    sections = []
+    for idx, img_p in enumerate(page_imgs, start=1):
+        sections.append(
+            f"""<section class="gpage">
+  <div class="ghdr">原卷第 {idx} 页 · 0–100% 坐标标尺（仅用于读坐标，请勿用于最终成品）</div>
+  <div class="gwrap"><img src="{img_data_uri(img_p)}" alt="page {idx}" />{grid_markup}</div>
+</section>"""
+        )
+
+    doc = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>坐标标尺参考图</title><style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ font-family: "Microsoft YaHei", sans-serif; background: #f1f5f9; padding: 12px; }}
+  .gpage {{ width: 162mm; margin: 0 auto 16px; background: #fff; padding: 6px; border: 1px solid #cbd5e1; }}
+  .ghdr {{ font-size: 10pt; font-weight: 700; color: #b4232a; margin-bottom: 4px; }}
+  .gwrap {{ position: relative; width: 158mm; height: 222mm; border: 1px solid #94a3b8; overflow: hidden; }}
+  .gwrap img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
+  .gv {{ position: absolute; top: 0; bottom: 0; width: 1px; pointer-events: none; }}
+  .gh {{ position: absolute; left: 0; right: 0; height: 1px; pointer-events: none; }}
+  .major {{ background: rgba(210, 38, 48, 0.52); }}
+  .minor {{ background: rgba(36, 81, 148, 0.25); }}
+  .tick {{ position: absolute; background: rgba(255,255,255,0.88); color: #b4232a; font-size: 8pt; font-weight: 700; padding: 0 2px; }}
+  .tx {{ top: 2px; transform: translateX(2px); }}
+  .ty {{ left: 2px; transform: translateY(2px); }}
+</style></head><body>{''.join(sections)}</body></html>"""
+    dst_html.parent.mkdir(parents=True, exist_ok=True)
+    dst_html.write_text(doc, encoding="utf-8")
+
+
+def prepare_pages_cmd(pdf_path, images_dir, out_dir: Path, no_grid: bool = False) -> None:
+    """一键无损拆页并生成 0–100% 坐标标尺图。"""
+    pages_dir = out_dir / "pages"
+    grid_dir = out_dir / "grid_pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    if pdf_path:
+        page_imgs = extract_pdf_pages(Path(pdf_path), pages_dir)
+    else:
+        src_imgs = load_images_from_dir(Path(images_dir))
+        page_imgs = []
+        for idx, p in enumerate(src_imgs, start=1):
+            dst = pages_dir / f"page_{idx:02d}{p.suffix.lower()}"
+            if p.resolve() != dst.resolve():
+                shutil.copy2(p, dst)
+            page_imgs.append(dst)
+
+    print(f"Clean pages ready: {pages_dir} ({len(page_imgs)} pages)")
+    if no_grid:
+        return
+
+    try:
+        for idx, p in enumerate(page_imgs, start=1):
+            make_grid_overlay_pil(p, grid_dir / f"grid_{idx:02d}.png")
+        print(f"Grid ruler images ready: {grid_dir} ({len(page_imgs)} PNGs, 0-100% scale)")
+    except ImportError:
+        fallback_html = out_dir / "grid_preview.html"
+        make_grid_html_fallback(page_imgs, fallback_html)
+        print(f"Pillow not installed; generated HTML grid reference: {fallback_html}")
+
+
+def render_html(cfg: dict, page_imgs: list) -> str:
     meta = cfg["meta"]
     questions = cfg["questions"]
     pages = cfg["pages"]
@@ -439,8 +583,8 @@ def find_browser() -> str:
 
 def export_pdf(html_path: Path, pdf_out: Path) -> None:
     browser = find_browser()
-    with tempfile.TemporaryDirectory(prefix="marked_pdf_prof_", ignore_cleanup_errors=True) as prof_dir:
-        tmp_pdf = Path(prof_dir) / "output.pdf"
+    with _temp_dir("marked_pdf_prof_") as prof_dir:
+        tmp_pdf = prof_dir / "output.pdf"
         cmd = [
             browser,
             "--headless=new",
@@ -457,7 +601,7 @@ def export_pdf(html_path: Path, pdf_out: Path) -> None:
         shutil.copy2(tmp_pdf, pdf_out)
 
 
-def load_images_from_dir(img_dir: Path) -> list[Path]:
+def load_images_from_dir(img_dir: Path) -> list:
     exts = {".jpg", ".jpeg", ".png"}
     imgs = sorted(p for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in exts)
     if not imgs:
@@ -466,11 +610,13 @@ def load_images_from_dir(img_dir: Path) -> list[Path]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="生成模考卷面批改 PDF")
+    parser = argparse.ArgumentParser(description="生成模考卷面批改 PDF（内置零依赖拆页与 0–100% 坐标标尺图）")
     parser.add_argument("--pdf", help="学生提交的原卷 PDF 路径（与 --images-dir 二选一）")
     parser.add_argument("--images-dir", help="已预处理/转正的页面图片目录（与 --pdf 二选一）")
+    parser.add_argument("--prepare-pages", help="备图模式：输出干净原卷页到 <dir>/pages/ 并生成 0–100% 坐标标尺图到 <dir>/grid_pages/")
+    parser.add_argument("--no-grid", action="store_true", help="配合 --prepare-pages 使用，仅拆出干净页面不绘制坐标网格")
     parser.add_argument("--data", help="批改数据 JSON 路径（生成 HTML/PDF 时必填）")
-    parser.add_argument("--out", help="输出批改 PDF 路径（非 --html-only 时必填）")
+    parser.add_argument("--out", help="输出批改 PDF 路径（非 --html-only/--prepare-pages 时必填）")
     parser.add_argument("--html-out", help="可选：保存中间 HTML 路径用于调试")
     parser.add_argument("--html-only", action="store_true", help="仅生成 HTML，不调用浏览器导出 PDF")
     parser.add_argument("--export-html", help="直接将已有 HTML 导出为 --out 指定的 PDF（自动走纯 ASCII 临时目录）")
@@ -485,14 +631,18 @@ def main():
 
     if bool(args.pdf) == bool(args.images_dir):
         parser.error("请提供 --pdf 或 --images-dir 中的一项。")
+
+    if args.prepare_pages:
+        prepare_pages_cmd(args.pdf, args.images_dir, Path(args.prepare_pages), no_grid=args.no_grid)
+        return
+
     if not args.data:
         parser.error("请提供 --data 批改数据 JSON 路径。")
     if not args.html_only and not args.out:
         parser.error("未启用 --html-only 时必须提供 --out。")
 
     cfg = json.loads(Path(args.data).read_text(encoding="utf-8-sig"))
-    with tempfile.TemporaryDirectory(prefix="marked_pdf_pages_", ignore_cleanup_errors=True) as tmp_dir:
-        work = Path(tmp_dir)
+    with _temp_dir("marked_pdf_pages_") as work:
         imgs = load_images_from_dir(Path(args.images_dir)) if args.images_dir else extract_pdf_pages(Path(args.pdf), work)
         html_str = render_html(cfg, imgs)
         html_path = Path(args.html_out) if args.html_out else (work / "marked_exam.html")

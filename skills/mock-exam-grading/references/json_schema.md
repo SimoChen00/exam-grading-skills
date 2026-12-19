@@ -31,8 +31,8 @@
 | `q_label` | 本页对应题号/标题（如 `Q3(a)(b)`、`封面 / 总分`） |
 | `q_score` | 页眉右上角得分徽章文字（如 `5 / 7`、`满分 6 / 6`） |
 | `q_status` | 徽章颜色：`ok`（绿）/ `part`（橙）/ `bad`（红）/ `info`（蓝） |
-| `stamps[]` | 原卷上的半透明得分章：`{ "x": 百分比, "y": 百分比, "text": "✓ 3/3", "status": "ok" }` |
-| `highlights[]` | 原卷上的错处框选/圈选：`{ "x", "y", "w", "h", "kind": "box\|oval\|dashed\|underline", "status": "bad\|part\|info", "tag": "①" }` |
-| `cards[]` | 右侧 `62mm` 批注卡片：`{ "title": "Q3(b) 扣分点 ①", "status": "part", "body": "支持 <b> 和 <br>" }` |
+| `stamps[]` | 可选。原卷上的半透明得分章：`{ "x": 百分比, "y": 百分比, "text": "✓ 3/3", "status": "ok" }`；稳健模式下可留空 `[]` 或仅放右侧安全列（如 `x=76`） |
+| `highlights[]` | 可选。原卷上的错处框选/圈选：`{ "x", "y", "w", "h", "kind": "box\|oval\|dashed\|underline", "status": "bad\|part\|info", "tag": "①" }`；**稳健模式或无法精准读格时请留空 `[]`** |
+| `cards[]` | 右侧 `62mm` 批注卡片：`{ "title": "Q3(b) 扣分点 ①", "status": "part", "body": "支持 <b> 和 <br>" }`；稳健模式下在首行摘录学生出错原句/公式 |
 
-> **对齐原则**：左侧扫描区按 `object-fit: contain` 显示原卷图片；设置 `stamps` 和 `highlights` 百分比坐标时，先目视估算后务必生成 PDF 并逐页查看渲染图，确认框选精确贴合错处且不盖住关键手写步骤。
+> **对齐原则**：左侧扫描区按 `object-fit: contain` 显示原卷图片。需要画框时，请先用 `--prepare-pages` 生成带 `0–100%` 坐标网格的 `grid_pages/` 辅助读格，生成 PDF 后逐页查看渲染图；若微调一次仍存在明显偏位或遮挡，直接清空该页 `highlights` 回退为稳健模式。

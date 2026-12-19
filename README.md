@@ -91,7 +91,7 @@ git clone https://github.com/SimoChen00/exam-grading-skills.git
 
 | 依赖项 | `homework-grading` | `mock-exam-grading` | 说明 |
 | :--- | :---: | :---: | :--- |
-| Python 3.10+ | 必须 | 必须 | 任意系统 Python 均可 |
+| Python 3.9+ | 必须 | 必须 | 任意系统 Python 均可 |
 | `reportlab`、`Pillow` | 必须 | 不需要 | `pip install reportlab pillow` |
 | `openpyxl` | 不需要 | 必须 | `pip install openpyxl` |
 | Chrome 或 Edge | 不需要 | 必须（Headless 导 PDF） | 本机已安装即可，脚本自动探测 Windows / macOS / Linux 路径 |
@@ -123,8 +123,10 @@ git clone https://github.com/SimoChen00/exam-grading-skills.git
 
 ## 常见问题排查
 
-1. **得分章或红框盖住了学生的手写步骤？**
-   - 直接告知 Agent「第 X 页 Q2(b) 的得分章偏右，向左微调重新生成」即可；两个 Skill 均要求交付前逐页渲染核对坐标与版面。
+1. **普通视觉模型或双模型接力（如混元 + DeepSeek）画框不准怎么办？**
+   - 两个 Skill 均已内置**双档定位策略**与 **`--prepare-pages` 0–100% 坐标标尺图**：
+     - 备图时运行 `--prepare-pages tmp/work` 可一键零依赖无损拆页（无需安装 `PyPDF2` / `PyMuPDF` / `tesseract`），并同步生成带网格刻度的 `grid_pages/` 辅助视觉模型读格；
+     - 普通模型或纯文本接力时直接采用**稳健模式**（`highlights` 留空，由右侧卡片首行摘录学生出错原句定位），且核验时执行**“歪框即删”兜底**，确保成品始终干净无遮挡。
 2. **受限沙箱环境下模考 PDF 浏览器导出失败？**
    - 使用两段式导出：先用 `--html-only --html-out tmp/marked.html` 生成 HTML，再在沙箱外执行 `--export-html tmp/marked.html --out 最终.pdf`（自动走纯 ASCII 临时目录，避免中文路径问题）。
 3. **Excel 模考反馈表文字截断？**
